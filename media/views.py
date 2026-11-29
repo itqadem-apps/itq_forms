@@ -7,6 +7,9 @@
 - `POST uploads`, `POST uploads/<id>/grant`, `POST uploads/<id>/attach`:
   `create_upload_router` with `media.profiles.UPLOAD_PROFILES`, the
   `UploadRecord` store and `claim_upload`.
+- `POST media/status`: `create_status_router` over `StatusGate`, admitting
+  what `can_edit` allows (the upload edit rule) or the caller's own uploads
+  (`estate:AD-21`).
 
 Bodies are camelCase JSON; errors are `{"detail": ...}`. Every failure talking
 to media is 502 with a generic detail, so an expired service credential is not
@@ -23,6 +26,7 @@ from uuid import UUID
 
 import httpx
 from django.db import transaction
+from django.db.models import Q
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from pkg_auth.authorization import MissingPermission
@@ -32,9 +36,12 @@ from pkg_media import (
     MediaLibraryError,
     NotFoundError,
     ResolveStatus,
+    StatusGate,
+    StatusRequestError,
     UploadProfile,
     UploadRejected,
     claim_upload,
+    parse_status_request,
 )
 from pkg_media.service_uploads import UploadRecord as Record
 from pydantic import BaseModel, Field
@@ -48,8 +55,8 @@ from media.embedding import MEDIA_LINK_CACHE
 from media.models import DjangoUploadStore
 from media.profiles import FORMS_ANSWER_FILE, FORMS_ITEM_IMAGE, UPLOAD_PROFILES
 from survey_collections.models import SurveyCollection
-from surveys.models import Survey
-from user_surveys.models import UserQuestion
+from surveys.models import AnswerSchemaOption, Question, Section, Survey
+from user_surveys.models import UserAnswer, UserQuestion
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +232,30 @@ _CREATE_KEYS = tuple(actions["create"].value for actions in PERMISSION_MAP.value
 )
 
 
+def _require_survey_editor(survey: Survey, auth_ctx: Any) -> None:
+    """Raise unless `auth_ctx` may edit the live `survey`: it is of the
+    caller's organization (or the platform's) and the caller holds its kind's
+    update permission."""
+    ensure_in_org(survey, auth_ctx)
+    auth_ctx.require(get_permission_for_kind(survey.survey_type, "update").value)
+
+
+def _require_collection_editor(collection: SurveyCollection, auth_ctx: Any) -> None:
+    """Raise unless `auth_ctx` may edit the live `collection`: it is of the
+    caller's organization (or the platform's) and the caller holds
+    `collections:update`."""
+    ensure_in_org(collection, auth_ctx)
+    auth_ctx.require(Permission.COLLECTION_UPDATE.value)
+
+
+def _passes(check, row: Any, auth_ctx: Any) -> bool:
+    try:
+        check(row, auth_ctx)
+    except (TypeError, ValueError, PermissionError, MissingPermission):
+        return False
+    return True
+
+
 def _may_edit(viewer: Viewer, context: Dict[str, Any], profile: UploadProfile) -> bool:
     """Forms' rule for starting (and attaching) an upload: an answer file
     goes by `may_answer_with_file`; anything else needs a member of an
@@ -252,14 +283,12 @@ def _may_edit(viewer: Viewer, context: Dict[str, Any], profile: UploadProfile) -
             survey = Survey.objects.filter(pk=int(survey_id), deleted_at__isnull=True).first()
             if survey is None:
                 return False
-            ensure_in_org(survey, auth_ctx)
-            auth_ctx.require(get_permission_for_kind(survey.survey_type, "update").value)
+            _require_survey_editor(survey, auth_ctx)
         if collection_id is not None:
             collection = SurveyCollection.objects.filter(pk=int(collection_id), deleted_at__isnull=True).first()
             if collection is None:
                 return False
-            ensure_in_org(collection, auth_ctx)
-            auth_ctx.require(Permission.COLLECTION_UPDATE.value)
+            _require_collection_editor(collection, auth_ctx)
     except (TypeError, ValueError, PermissionError, MissingPermission) as exc:
         logger.info("Upload refused for %s: %s: %s", viewer.user_id, type(exc).__name__, exc)
         return False
@@ -369,3 +398,126 @@ def attach_upload(request: HttpRequest, session_id: UUID) -> JsonResponse:
         except NotFoundError:
             raise _Failed(404, "Upload session or asset not found")
     return JsonResponse({"sessionId": str(session_id), "assetId": str(claimed.asset.id)})
+
+
+# ── Processing status ───────────────────────────────────────────────────
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _editable_survey_assets(candidates: List[str], auth_ctx: Any) -> set[str]:
+    """Ids among `candidates` held by a live survey (artwork) or a live
+    section, question or option of one, that `auth_ctx` may edit. A legacy
+    question has no `survey_id` and belongs through its section."""
+    held: Dict[int, set[str]] = {}
+
+    def hold(survey_id: Optional[int], asset_id: Optional[str]) -> None:
+        if survey_id is not None and asset_id:
+            held.setdefault(survey_id, set()).add(asset_id)
+
+    for pk, thumb, cover in Survey.objects.filter(
+        Q(thumb_id__in=candidates) | Q(cover_id__in=candidates), deleted_at__isnull=True,
+    ).values_list("pk", "thumb_id", "cover_id"):
+        hold(pk, thumb)
+        hold(pk, cover)
+    for survey_id, asset_id in Section.objects.filter(cover_asset_id__in=candidates).values_list(
+        "survey_id", "cover_asset_id"
+    ):
+        hold(survey_id, asset_id)
+    for survey_id, section_survey_id, asset_id in Question.objects.filter(
+        cover_asset_id__in=candidates
+    ).values_list("survey_id", "section__survey_id", "cover_asset_id"):
+        hold(survey_id if survey_id is not None else section_survey_id, asset_id)
+    for survey_id, asset_id in AnswerSchemaOption.objects.filter(image_asset_id__in=candidates).values_list(
+        "survey_id", "image_asset_id"
+    ):
+        hold(survey_id, asset_id)
+    if not held:
+        return set()
+
+    editable: set[str] = set()
+    for survey in Survey.objects.filter(pk__in=held, deleted_at__isnull=True):
+        if _passes(_require_survey_editor, survey, auth_ctx):
+            editable |= held[survey.pk]
+    return editable
+
+
+def _editable_collection_assets(candidates: List[str], auth_ctx: Any) -> set[str]:
+    """Ids among `candidates` that are the artwork of a live collection
+    `auth_ctx` may edit."""
+    editable: set[str] = set()
+    for collection in SurveyCollection.objects.filter(
+        Q(thumb_id__in=candidates) | Q(cover_id__in=candidates), deleted_at__isnull=True,
+    ):
+        if _passes(_require_collection_editor, collection, auth_ctx):
+            editable.update(a for a in (collection.thumb_id, collection.cover_id) if a)
+    return editable
+
+
+def _own_answer_files(candidates: List[str], viewer: Viewer) -> set[str]:
+    """Ids among `candidates` held by an answer the viewer may still answer
+    with a file (`may_answer_with_file`): their own unsubmitted attempt."""
+    rows = UserAnswer.objects.filter(
+        file_asset_id__in=candidates, user_survey__user_id=viewer.user_id,
+    ).values_list(
+        "file_asset_id", "user_survey_id", "question_id"
+    )
+    return {
+        asset_id
+        for asset_id, user_survey_id, question_id in rows
+        if may_answer_with_file(viewer.user_id, {"userSurveyId": user_survey_id, "questionId": question_id})
+    }
+
+
+def can_edit(viewer: Viewer, asset_ids: List[UUID]) -> set[str]:
+    """The ids in `asset_ids` held by a forms record `viewer` may edit, by
+    the rule `_may_edit` applies to uploads, lower-cased: survey, section,
+    question and option artwork for the survey kind's `update` in its
+    organization, collection artwork for `collections:update` in its
+    organization, and an answer file of the caller's own unsubmitted attempt.
+    Learner snapshot copies are never editable."""
+    wanted = {str(a).lower() for a in asset_ids}
+    if not wanted:
+        return set()
+    # The columns are strings written by clients; match either case.
+    candidates = sorted(wanted | {a.upper() for a in wanted})
+
+    found = _own_answer_files(candidates, viewer)
+    auth_ctx = viewer.auth_context
+    if auth_ctx is not None:
+        found |= _editable_survey_assets(candidates, auth_ctx)
+        found |= _editable_collection_assets(candidates, auth_ctx)
+    return {a.lower() for a in found} & wanted
+
+
+def _session_owner(viewer: Viewer) -> str:
+    # What `start_upload` stores as the record's owner.
+    return viewer.user_id
+
+
+def _status_answer(body: Dict[str, Any], status: int = 200) -> JsonResponse:
+    # Per user, so never cached.
+    return JsonResponse(body, status=status, headers=_NO_STORE)
+
+
+@_endpoint("POST")
+def asset_status(request: HttpRequest) -> JsonResponse:
+    """`create_status_router`'s contract: each id's overall processing state,
+    `forbidden` unless `can_edit` admits it or it is the caller's own upload.
+    Never 401 or 403: a missing or stale token is anonymous, and
+    `X-On-Behalf-Of` is not read."""
+    try:
+        ids = parse_status_request(request.body)
+    except StatusRequestError as exc:
+        return _status_answer({"detail": str(exc)}, 400)
+    client = build_client()
+    if client is None:
+        logger.warning("Media library request failed: the media library is not configured")
+        return _status_answer({"detail": "Media library request failed"}, 502)
+    gate = StatusGate(client, can_edit, store=store, get_owner=_session_owner)
+    try:
+        items = gate.status(_viewer(request), ids)
+    except MediaLibraryError as exc:
+        logger.warning("Media library request failed: %s: %s", type(exc).__name__, exc)
+        return _status_answer({"detail": "Media library request failed"}, 502)
+    return _status_answer(StatusGate.to_payload(items))
