@@ -67,7 +67,7 @@ jobs:
 
       - name: Run Tests
         # pytest.ini supplies --no-migrations and -p tests_env (sqlite + test signing key).
-        run: pytest -q -rs -p no:cacheprovider
+        run: python -m pytest -q -rs -p no:cacheprovider
 
   tag-and-release:
     needs: test
