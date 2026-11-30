@@ -22,20 +22,29 @@ from app.messaging import runtime
 
 
 class _HangingBroker:
-    """Never returns from stop(), and ignores cancellation on the way out."""
+    """Never returns from stop(), and ignores the cancellation sent to it.
+
+    One cancellation is swallowed — that is all `asyncio.wait_for` (or
+    `_bounded`) ever sends, so `wait_for` would hang awaiting it. A later
+    one is honoured: `stop_consumers()` abandons the task, and the event
+    loop's teardown cancels every leftover task and waits for it, so a task
+    that swallowed cancellation forever would hang the run after the test
+    itself had passed.
+    """
 
     def __init__(self):
         self.stop_called = False
 
     async def stop(self):
         self.stop_called = True
+        swallowed = False
         while True:
             try:
                 await asyncio.sleep(3600)
             except asyncio.CancelledError:
-                # Deliberately swallowed: this is what makes `asyncio.wait_for`
-                # insufficient, since it awaits the cancellation it requests.
-                continue
+                if swallowed:
+                    raise
+                swallowed = True
 
 
 class _CleanBroker:

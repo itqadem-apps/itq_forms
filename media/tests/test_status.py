@@ -298,14 +298,21 @@ def test_a_stale_token_reads_as_anonymous_never_401(media, survey_assets, monkey
     assert json.loads(response.content)["items"][0]["status"] == "forbidden"
 
 
-def test_on_behalf_of_is_answered_as_the_tokens_subject(media, survey_assets, user, user2):
+@pytest.mark.parametrize("signed_in", [True, False], ids=["editor", "anonymous"])
+def test_on_behalf_of_gets_pkg_auths_refusal(media, survey_assets, user, user2, signed_in):
     media.add(survey_assets[0], "ready")
 
-    statuses = _statuses(
-        [survey_assets[0]], user=user.pk, auth=_AuthContext(ORG, *EDITOR), HTTP_X_ON_BEHALF_OF=user2.pk,
+    response = _post(
+        {"assetIds": [str(survey_assets[0])]},
+        user=user.pk if signed_in else None,
+        auth=_AuthContext(ORG, *EDITOR) if signed_in else None,
+        HTTP_X_ON_BEHALF_OF=str(user2.pk),
     )
 
-    assert statuses == ["ready"]
+    assert response.status_code == 403
+    assert json.loads(response.content) == {"detail": "X-On-Behalf-Of is not accepted here"}
+    assert response["Cache-Control"] == "no-store"
+    assert media.resolved == []
 
 
 @pytest.mark.parametrize("raw", [

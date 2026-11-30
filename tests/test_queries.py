@@ -3,6 +3,7 @@ import json
 import uuid
 
 import pytest
+from django.db import connection
 from django.test import Client, RequestFactory
 
 from surveys.models import (
@@ -19,6 +20,19 @@ from user_surveys.models import UserAnswer, UserSurvey
 from user_surveys.services import enroll_user_in_assessment
 
 ORG = uuid.UUID("11111111-1111-1111-1111-111111111111")
+PUBLISHED = Survey.STATUS_PUBLISHED
+
+# These requests carry no auth context, so they read the public set only —
+# published rows (ruled 2026-09-24, `app.platform.scope_listing_to_caller`
+# and the `survey` detail resolver). Every row a test expects back is
+# published for that reason.
+
+
+@pytest.fixture
+def published_survey(survey):
+    survey.status = PUBLISHED
+    survey.save(update_fields=["status"])
+    return survey
 
 
 def _gql(client, query, variables=None):
@@ -50,7 +64,7 @@ class TestSurveysQuery:
         assert data["data"]["surveys"]["total"] == 0
         assert data["data"]["surveys"]["items"] == []
 
-    def test_surveys_returns_created(self, survey):
+    def test_surveys_returns_created(self, published_survey):
         client = Client()
         status, data = _gql(client, """
             query {
@@ -68,7 +82,7 @@ class TestSurveysQuery:
 
     def test_surveys_pagination(self):
         for i in range(5):
-            Survey.objects.create(organization_id=ORG)
+            Survey.objects.create(organization_id=ORG, status=PUBLISHED)
 
         client = Client()
         status, data = _gql(client, """
@@ -86,7 +100,7 @@ class TestSurveysQuery:
 
     def test_surveys_offset(self):
         for i in range(5):
-            Survey.objects.create(organization_id=ORG)
+            Survey.objects.create(organization_id=ORG, status=PUBLISHED)
 
         client = Client()
         status, data = _gql(client, """
@@ -120,12 +134,13 @@ class TestSurveysQuery:
 
     def test_surveys_category_tree_facet(self):
         root = Category.objects.create(tree_id=uuid.uuid4(), name="Psychology", path_text="Psychology")
-        child = Category.objects.create(tree_id=root.tree_id, name="Clinical", path_text="Psychology / Clinical")
+        # Taxonomy joins ancestry with dots (`taxonomy.projection.PATH_SEP`).
+        child = Category.objects.create(tree_id=root.tree_id, name="Clinical", path_text="Psychology.Clinical")
         CategoryTranslation.objects.create(category=root, language="ar", name="علم النفس", slug="psychology")
         CategoryTranslation.objects.create(category=child, language="ar", name="سريري", slug="clinical")
 
-        Survey.objects.create(organization_id=ORG, survey_type="survey", category=child)
-        Survey.objects.create(organization_id=ORG, survey_type="survey", category=root)
+        Survey.objects.create(organization_id=ORG, survey_type="survey", status=PUBLISHED, category=child)
+        Survey.objects.create(organization_id=ORG, survey_type="survey", status=PUBLISHED, category=root)
 
         client = Client()
         status, data = _gql(client, """
@@ -159,11 +174,14 @@ class TestSurveysQuery:
         assert root_node["children"][0]["name"] == "Clinical"
         assert root_node["children"][0]["count"] == 1
 
+    @pytest.mark.skipif(
+        connection.vendor != "postgresql", reason="needs Postgres full-text search"
+    )
     def test_surveys_search(self):
         from surveys.models import SurveyTranslation
-        s1 = Survey.objects.create(organization_id=ORG)
+        s1 = Survey.objects.create(organization_id=ORG, status=PUBLISHED)
         SurveyTranslation.objects.create(survey=s1, language="en", title="Psychology Assessment")
-        s2 = Survey.objects.create(organization_id=ORG)
+        s2 = Survey.objects.create(organization_id=ORG, status=PUBLISHED)
         SurveyTranslation.objects.create(survey=s2, language="en", title="Math Exam")
 
         client = Client()
@@ -205,7 +223,8 @@ class TestSurveysQuery:
 
 # ── survey (single) query ──────────────────────────────────────
 class TestSurveyQuery:
-    def test_survey_by_id(self, survey):
+    def test_survey_by_id(self, published_survey):
+        survey = published_survey
         client = Client()
         status, data = _gql(client, """
             query($id: ID!) {
@@ -230,7 +249,8 @@ class TestSurveyQuery:
         assert status == 200
         assert data["data"]["survey"] is None
 
-    def test_survey_with_sections(self, survey, section):
+    def test_survey_with_sections(self, published_survey, section):
+        survey = published_survey
         client = Client()
         status, data = _gql(client, """
             query($id: ID!) {
@@ -310,7 +330,9 @@ class TestCollectionsQuery:
     def test_collections_pagination(self):
         from survey_collections.models import SurveyCollectionTranslation
         for i in range(5):
-            c = SurveyCollection.objects.create(organization_id=ORG)
+            c = SurveyCollection.objects.create(
+                organization_id=ORG, status=SurveyCollection.STATUS_PUBLISHED,
+            )
             SurveyCollectionTranslation.objects.create(
                 collection=c, language="en", title=f"Collection {i}",
             )

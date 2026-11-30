@@ -25,11 +25,16 @@ from typing import Any, Dict, Iterator, List, Optional
 from uuid import UUID
 
 import httpx
+from asgiref.sync import async_to_sync
 from django.db import transaction
 from django.db.models import Q
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from pkg_auth.authorization import MissingPermission
+from pkg_auth.integrations.django.auth_context_middleware import (
+    ON_BEHALF_OF_HEADER,
+    AuthContextMiddleware,
+)
 from pkg_media import (
     AccessGate,
     GrantScope,
@@ -500,12 +505,36 @@ def _status_answer(body: Dict[str, Any], status: int = 200) -> JsonResponse:
     return JsonResponse(body, status=status, headers=_NO_STORE)
 
 
+async def _delegation_accepted(request: HttpRequest) -> HttpResponse:
+    return HttpResponse(status=204)
+
+
+def _on_behalf_of_refusal(request: HttpRequest) -> Optional[JsonResponse]:
+    """pkg_auth's own answer to a request carrying `X-On-Behalf-Of`, or None
+    when there is no such header or pkg_auth lets it through. Decided by
+    running pkg_auth's Django `AuthContextMiddleware` on the request, which
+    refuses the header whatever its value (`auth:AD-1`); the value is never
+    read here (`estate:AD-27`)."""
+    if request.headers.get(ON_BEHALF_OF_HEADER) is None:
+        return None
+    answer = async_to_sync(AuthContextMiddleware(_delegation_accepted))(request)
+    if answer.status_code == 204:
+        return None
+    return _status_answer(json.loads(answer.content), answer.status_code)
+
+
 @_endpoint("POST")
 def asset_status(request: HttpRequest) -> JsonResponse:
     """`create_status_router`'s contract: each id's overall processing state,
     `forbidden` unless `can_edit` admits it or it is the caller's own upload.
-    Never 401 or 403: a missing or stale token is anonymous, and
-    `X-On-Behalf-Of` is not read."""
+    Without `X-On-Behalf-Of`, never 401 or 403: a missing or stale token is
+    anonymous. A request carrying that header is pkg_auth's to decide
+    (`estate:AD-21`): its refusal is answered unchanged, status and `detail`
+    (today 403 "X-On-Behalf-Of is not accepted here"), never as the token's
+    own subject or as anonymous."""
+    refusal = _on_behalf_of_refusal(request)
+    if refusal is not None:
+        return refusal
     try:
         ids = parse_status_request(request.body)
     except StatusRequestError as exc:

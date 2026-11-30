@@ -17,7 +17,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    # The suite runs in about a minute; a hung test must fail the gate, not hold
+    # the runner for GitHub's 6-hour default.
+    timeout-minutes: 20
+    env:
+      # No DATABASE_URL on purpose: it would override the in-memory sqlite test
+      # database that tests_env.py / conftest.py pin. The Postgres-only tests
+      # (id counters, full-text search) skip on sqlite by design.
+      # Keycloak placeholders only make AccountsConfig.ready() install pkg_auth;
+      # nothing contacts them.
+      KEYCLOAK_REALM: itqadem
+      KEYCLOAK_BASE_URL: http://localhost:8080
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install System Packages
+        # The same build dependencies the Dockerfile installs (xhtml2pdf's cairo, libmagic).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gettext libmagic-dev pkg-config libcairo2-dev
+
+      # The private pkg-media pin needs the package-reader token here too (estate:AD-24).
+      - name: Mint Package Reader Token
+        id: pkg_reader_token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.PKG_READER_APP_ID }}
+          private-key: ${{ secrets.PKG_READER_PRIVATE_KEY }}
+          owner: Itqadem
+          repositories: pkg_media
+
+      - name: Install Packages
+        env:
+          PKG_READER_TOKEN: ${{ steps.pkg_reader_token.outputs.token }}
+        run: |
+          git config --global url."https://x-access-token:${PKG_READER_TOKEN}@github.com/Itqadem/".insteadOf "https://github.com/Itqadem/"
+          python -m pip install --upgrade pip
+          # Test runner is not pinned in requirements.txt; pytest-asyncio runs
+          # the async messaging/auth-event tests.
+          pip install -r requirements.txt pytest==9.2.0 pytest-django==4.14.0 pytest-asyncio==1.4.1
+
+      - name: Run Tests
+        # pytest.ini supplies --no-migrations and -p tests_env (sqlite + test signing key).
+        run: pytest -q -rs -p no:cacheprovider
+
   tag-and-release:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
